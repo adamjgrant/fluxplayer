@@ -12,6 +12,7 @@ import pytest
 from flux import Flux
 from flux_player.cli import EXIT_ERROR, EXIT_GUARD_BLOCKED, EXIT_OK, run_cli
 from flux_player.engine import (
+    ConstantMutationError,
     FluxEngine,
     InvalidTransitionError,
     StateMismatchError,
@@ -924,3 +925,122 @@ class TestCLISubcommandsAndLegacyCompatibility:
         assert passed.passed
         assert passed.persona == "Showrunner"
         assert passed.model == "opus"
+
+
+class TestCartridgeConstants:
+    def test_declarative_if_constant_prunes_graph_and_persists_in_session(
+        self, tmp_path: Path
+    ) -> None:
+        cart_yaml = tmp_path / "cartridge.yaml"
+        cart_yaml.write_text(
+            """
+name: DualModeWorkflow
+constants:
+  lite_mode:
+    default: false
+    choices: [true, false]
+    description: Skip heavy research stage when true
+states:
+  START:
+    prompt: "Start (lite={lite_mode})"
+    transitions:
+      - target: HEAVY_RESEARCH
+        unless_constant:
+          lite_mode: true
+      - target: BUILD
+        if_constant:
+          lite_mode: true
+  HEAVY_RESEARCH:
+    unless_constant:
+      lite_mode: true
+    prompt: "Deep research"
+    transitions:
+      - target: BUILD
+  BUILD:
+    prompt: "Build output"
+    transitions:
+      - target: DONE
+  DONE:
+    terminal: true
+    prompt: "Finished (lite={constants.lite_mode})"
+""",
+            encoding="utf-8",
+        )
+
+        # Default mode (`lite_mode=false`): HEAVY_RESEARCH is active
+        default_cart = load_cartridge(cart_yaml, ignore_session_constants=True)
+        assert default_cart.constants == {"lite_mode": False}
+        assert "HEAVY_RESEARCH" in default_cart.states
+        assert not has_validation_errors(validate_cartridge(default_cart), strict=True)
+
+        # Start session via CLI with `-D lite_mode=true`
+        rc = run_cli(["-C", str(tmp_path), "start", "-D", "lite_mode=true"])
+        assert rc == EXIT_OK
+
+        # Subsequent commands WITHOUT `-D` remember the bound constant & pruned state machine!
+        reloaded = load_cartridge(base_dir=tmp_path)
+        assert reloaded.constants == {"lite_mode": True}
+        assert "HEAVY_RESEARCH" not in reloaded.states
+        assert [t.target for t in reloaded.states["START"].transitions] == ["BUILD"]
+        assert not has_validation_errors(validate_cartridge(reloaded), strict=True)
+        mermaid = render_mermaid(reloaded)
+        assert "HEAVY_RESEARCH" not in mermaid
+        assert "START --> BUILD" in mermaid
+
+        # Attempting to mutate a locked constant via `-D` or `--set` fails with EXIT_ERROR
+        assert run_cli(["-C", str(tmp_path), "step", "BUILD", "-D", "lite_mode=false"]) == EXIT_ERROR
+        assert run_cli(["-C", str(tmp_path), "step", "BUILD", "--set", "lite_mode=false"]) == EXIT_ERROR
+
+        # Valid transitions work seamlessly on the specialized graph
+        assert run_cli(["-C", str(tmp_path), "step", "BUILD"]) == EXIT_OK
+        assert run_cli(["-C", str(tmp_path), "step", "DONE"]) == EXIT_OK
+
+        # `--reset` unlocks constants for a brand-new session
+        assert run_cli(["-C", str(tmp_path), "start", "--reset", "-D", "lite_mode=false"]) == EXIT_OK
+        after_reset = load_cartridge(base_dir=tmp_path)
+        assert after_reset.constants == {"lite_mode": False}
+        assert "HEAVY_RESEARCH" in after_reset.states
+
+    def test_python_build_cartridge_factory_and_invalid_constant_validation(
+        self, tmp_path: Path
+    ) -> None:
+        py_cart = tmp_path / "cartridge.py"
+        py_cart.write_text(
+            """
+CONSTANTS = {
+    "flavor": {"default": "standard", "choices": ["standard", "express"]},
+}
+
+def build_cartridge(constants):
+    express = constants["flavor"] == "express"
+    states = {
+        "START": {
+            "prompt": f"Flavor={constants['flavor']}",
+            "transitions": [{"target": "DONE" if express else "QA"}],
+        },
+        "DONE": {"terminal": True, "prompt": "Complete"},
+    }
+    if not express:
+        states["QA"] = {"prompt": "Run QA", "transitions": [{"target": "DONE"}]}
+    return {"name": "FactoryCart", "states": states}
+""",
+            encoding="utf-8",
+        )
+
+        c_std = load_cartridge(py_cart)
+        assert set(c_std.states) == {"START", "QA", "DONE"}
+
+        c_exp = load_cartridge(py_cart, constants={"flavor": "express"})
+        assert set(c_exp.states) == {"START", "DONE"}
+
+        with pytest.raises(CartridgeLoadError, match="Unknown cartridge constant"):
+            load_cartridge(py_cart, constants={"bogus": 1})
+
+        with pytest.raises(CartridgeLoadError, match="Invalid value"):
+            load_cartridge(py_cart, constants={"flavor": "turbo"})
+
+        eng = FluxEngine(c_exp, working_dir=tmp_path)
+        eng.start()
+        with pytest.raises(ConstantMutationError):
+            eng.step("DONE", data_updates={"flavor": "standard"})
+

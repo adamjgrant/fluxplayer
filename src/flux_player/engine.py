@@ -59,6 +59,10 @@ class StateMismatchError(FluxError, ValueError):
     """Caller passed `-s` that conflicts with persisted session state."""
 
 
+class ConstantMutationError(FluxError, ValueError):
+    """Caller attempted to mutate or override an immutable session constant."""
+
+
 class HookExecutionError(FluxError):
     """Lifecycle or deterministic state `run` hook failed."""
 
@@ -167,6 +171,8 @@ class FluxEngine:
 
     def _extra_vars(self, state_name: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         base: dict[str, Any] = {
+            **self.cartridge.constants,
+            "constants": dict(self.cartridge.constants),
             "state": state_name,
             "working_dir": str(self.working_dir),
             "cartridge_dir": str(self.cartridge_dir),
@@ -174,6 +180,30 @@ class FluxEngine:
         if extra:
             base.update(extra)
         return base
+
+    def _guard_constant_writes(self, updates: dict[str, Any] | None) -> None:
+        if not updates or not self.cartridge.constants:
+            return
+        for key, val in updates.items():
+            if key in self.cartridge.constants and val != self.cartridge.constants[key]:
+                raise ConstantMutationError(
+                    f"Cannot overwrite immutable cartridge constant '{key}' "
+                    f"(locked to {self.cartridge.constants[key]!r}) via session data."
+                )
+
+    def _verify_session_constants(self, session: SessionState) -> None:
+        if not session.constants:
+            if self.cartridge.constants:
+                session.constants = copy.deepcopy(self.cartridge.constants)
+            return
+        for key, bound_val in session.constants.items():
+            cur_val = self.cartridge.constants.get(key)
+            if key not in self.cartridge.constants or cur_val != bound_val:
+                raise ConstantMutationError(
+                    f"Active session has locked constant '{key}={bound_val!r}', "
+                    f"which conflicts with '{key}={cur_val!r}'. "
+                    "Pass `flux start --reset -D ...` to start a new session with different constants."
+                )
 
     def _make_ctx(
         self,
@@ -192,6 +222,7 @@ class FluxEngine:
             cartridge_dir=self.cartridge_dir,
             state_entered_at=session.state_entered_at,
             entry_snapshots=dict(session.entry_snapshots),
+            constants=copy.deepcopy(self.cartridge.constants),
         )
 
     def has_session(self) -> bool:
@@ -383,6 +414,10 @@ class FluxEngine:
             env["FLUX_DATA_JSON"] = json.dumps(data)
         except TypeError:
             env["FLUX_DATA_JSON"] = "{}"
+        try:
+            env["FLUX_CONSTANTS_JSON"] = json.dumps(self.cartridge.constants)
+        except TypeError:
+            env["FLUX_CONSTANTS_JSON"] = "{}"
 
         proc = subprocess.run(
             cmd,
@@ -462,14 +497,28 @@ class FluxEngine:
     def _subcartridge_engine(self, state_cfg: StateConfig) -> FluxEngine:
         assert state_cfg.subcartridge is not None
         sub_spec = state_cfg.subcartridge
+        sub_sf = self._subcartridge_state_path(state_cfg)
+        sub_consts: dict[str, Any] = {}
+        for k, v in sub_spec.constants.items():
+            sub_consts[k] = v
         try:
-            sub_cart = load_cartridge(sub_spec.path, base_dir=self.cartridge_dir)
+            sub_cart = load_cartridge(
+                sub_spec.path,
+                base_dir=self.cartridge_dir,
+                state_file=sub_sf,
+                constants=sub_consts or None,
+            )
         except FileNotFoundError:
-            sub_cart = load_cartridge(sub_spec.path, base_dir=self.working_dir)
+            sub_cart = load_cartridge(
+                sub_spec.path,
+                base_dir=self.working_dir,
+                state_file=sub_sf,
+                constants=sub_consts or None,
+            )
         return FluxEngine(
             cartridge=sub_cart,
             working_dir=self.working_dir,
-            state_file=self._subcartridge_state_path(state_cfg),
+            state_file=sub_sf,
             style=self.style,
         )
 
@@ -598,7 +647,10 @@ class FluxEngine:
                 f"Initial state '{init_state}' does not exist in cartridge '{self.cartridge.name}'."
             )
         data = copy.deepcopy(self.cartridge.initial_data)
+        for k, v in self.cartridge.constants.items():
+            data.setdefault(k, copy.deepcopy(v))
         if data_updates:
+            self._guard_constant_writes(data_updates)
             data.update(data_updates)
 
         session = SessionState(
@@ -606,6 +658,7 @@ class FluxEngine:
             current_state=init_state,
             history=[],
             data=data,
+            constants=copy.deepcopy(self.cartridge.constants),
             attempts={},
             step_count=0,
             last_errors=[],
@@ -622,6 +675,7 @@ class FluxEngine:
         persist_subcartridges: bool = False,
     ) -> StepOutcome:
         state_cfg = self.cartridge.states[outcome.current_state]
+        outcome.constants = copy.deepcopy(self.cartridge.constants)
         outcome.worker = self._resolved_worker(state_cfg, session.data)
         if outcome.subcartridge_status is None and state_cfg.subcartridge is not None:
             outcome.subcartridge_status = self._subcartridge_summary(
@@ -667,6 +721,8 @@ class FluxEngine:
                 )
             else:
                 session = existing
+                self._verify_session_constants(session)
+                self._guard_constant_writes(data_updates)
                 if session.current_state not in self.cartridge.states:
                     session = self._init_session(
                         data_updates=data_updates,
@@ -757,8 +813,11 @@ class FluxEngine:
             session = self.load_session()
             if session is None:
                 session = self._init_session(persist_subcartridges=True)
+            else:
+                self._verify_session_constants(session)
             from_state = session.current_state
             if data_updates:
+                self._guard_constant_writes(data_updates)
                 session.data.update(data_updates)
             if from_state != resolved:
                 session.history.append(from_state)
@@ -1031,6 +1090,7 @@ class FluxEngine:
                 if loaded is None:
                     session = self._init_session(persist_subcartridges=will_persist)
                 else:
+                    self._verify_session_constants(loaded)
                     session = copy.deepcopy(loaded) if dry_run else loaded
 
                 if expected_from_state is not None:
@@ -1108,6 +1168,7 @@ class FluxEngine:
                     self._sync_subcartridge_outputs(sub_spec, sub_sess.data, session)
 
             if data_updates:
+                self._guard_constant_writes(data_updates)
                 session.data.update(data_updates)
 
             # Resolve `.AUTO` (`flux next` / `flux check`)

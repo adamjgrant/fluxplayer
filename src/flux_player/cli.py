@@ -8,9 +8,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from flux_player.engine import FluxEngine, FluxError, default_state_file
+from flux_player.engine import ConstantMutationError, FluxEngine, FluxError, default_state_file
 from flux_player.loader import (
     CartridgeLoadError,
+    bound_constants_from_session,
     export_python_to_yaml,
     load_cartridge,
     resolve_cartridge_path,
@@ -117,6 +118,14 @@ def _common_parser() -> argparse.ArgumentParser:
         dest="as_json",
         action="store_true",
         help="Emit structured JSON output",
+    )
+    common.add_argument(
+        "-D",
+        "--define",
+        dest="defines",
+        action="append",
+        metavar="KEY=VALUE",
+        help="Define an immutable cartridge constant KEY=VALUE (locked in session state on start)",
     )
     return common
 
@@ -383,6 +392,8 @@ def _first_positional(argv: list[str]) -> str | None:
         "--transition",
         "-d",
         "--data",
+        "-D",
+        "--define",
         "--set",
         "--style",
         "--state-file",
@@ -427,10 +438,26 @@ def _make_engine(
     state_file_arg: str | None,
     project_dir_arg: str | None = None,
     style: RenderStyle = "agent",
+    defines: dict[str, Any] | None = None,
+    reset: bool = False,
 ) -> FluxEngine:
     working_dir, state_file = _resolve_dirs(project_dir_arg, state_file_arg)
     effective_sf = state_file or default_state_file(working_dir)
-    cartridge = load_cartridge(cartridge_arg, base_dir=working_dir, state_file=effective_sf)
+    if not reset and defines and effective_sf.is_file():
+        bound = bound_constants_from_session(working_dir, state_file=effective_sf)
+        for key, val in defines.items():
+            if key in bound and bound[key] != val:
+                raise ConstantMutationError(
+                    f"Cannot redefine locked session constant '{key}={bound[key]!r}' to {val!r}. "
+                    "Pass `flux start --reset -D ...` to start a fresh session."
+                )
+    cartridge = load_cartridge(
+        cartridge_arg,
+        base_dir=working_dir,
+        state_file=effective_sf,
+        constants=defines,
+        ignore_session_constants=reset,
+    )
     return FluxEngine(cartridge=cartridge, working_dir=working_dir, state_file=state_file, style=style)
 
 
@@ -479,6 +506,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(render_agent_guide(ns.cartridge))
                 return EXIT_OK
 
+            defines = parse_data_inputs(None, getattr(ns, "defines", None))
+
             if cmd == "export":
                 working_dir, state_file = _resolve_dirs(ns.project_dir, ns.state_file)
                 resolved = resolve_cartridge_path(
@@ -486,7 +515,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                     base_dir=working_dir,
                     state_file=state_file,
                 )
-                yaml_path = export_python_to_yaml(resolved, output_path=ns.output, base_dir=working_dir)
+                yaml_path = export_python_to_yaml(
+                    resolved,
+                    output_path=ns.output,
+                    base_dir=working_dir,
+                    constants=defines or None,
+                )
                 if ns.as_json:
                     print(json.dumps({"exported": str(yaml_path)}))
                 else:
@@ -495,7 +529,13 @@ def run_cli(argv: list[str] | None = None) -> int:
 
             if cmd == "validate":
                 working_dir, state_file = _resolve_dirs(ns.project_dir, ns.state_file)
-                cartridge = load_cartridge(ns.cartridge, base_dir=working_dir, state_file=state_file)
+                cartridge = load_cartridge(
+                    ns.cartridge,
+                    base_dir=working_dir,
+                    state_file=state_file,
+                    constants=defines or None,
+                    ignore_session_constants=bool(defines),
+                )
                 issues = validate_cartridge(cartridge)
                 has_err = has_validation_errors(issues, strict=ns.strict)
                 if ns.as_json:
@@ -505,6 +545,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                                 "valid": not has_err,
                                 "strict": ns.strict,
                                 "cartridge": str(cartridge.source_path or cartridge.name),
+                                "constants": cartridge.constants,
                                 "state_count": len(cartridge.states),
                                 "issues": [i.to_dict() for i in issues],
                             },
@@ -526,7 +567,13 @@ def run_cli(argv: list[str] | None = None) -> int:
 
             if cmd == "graph":
                 working_dir, state_file = _resolve_dirs(ns.project_dir, ns.state_file)
-                cartridge = load_cartridge(ns.cartridge, base_dir=working_dir, state_file=state_file)
+                cartridge = load_cartridge(
+                    ns.cartridge,
+                    base_dir=working_dir,
+                    state_file=state_file,
+                    constants=defines or None,
+                    ignore_session_constants=bool(defines),
+                )
                 mermaid = render_mermaid(cartridge)
                 if ns.as_json:
                     print(json.dumps({"mermaid": mermaid}, indent=2))
@@ -556,13 +603,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "status":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 session = engine.load_session()
                 if session is None:
                     payload = {
                         "active": False,
                         "cartridge": str(engine.cartridge.source_path or engine.cartridge.name),
                         "initial_state": engine.cartridge.initial_state,
+                        "constants": engine.cartridge.constants,
                         "state_file": str(engine.state_file),
                     }
                     if ns.as_json:
@@ -604,6 +654,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     print(json.dumps(info, indent=2))
                 else:
                     print(f"Cartridge:   {engine.cartridge.name} ({engine.cartridge.source_path})")
+                    if engine.cartridge.constants:
+                        print(f"Constants:   {json.dumps(engine.cartridge.constants)}")
                     print(f"State:       {session.current_state}{' (terminal)' if state_cfg and state_cfg.terminal else ''}")
                     if state_cfg and state_cfg.persona:
                         print(f"Persona:     {state_cfg.persona}")
@@ -628,7 +680,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "prompt":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 text = engine.prompt(raw=ns.raw, state_override=ns.state)
                 if ns.as_json:
                     print(json.dumps({"raw": ns.raw, "prompt": text}, indent=2))
@@ -637,7 +691,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "log":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 limit = None if ns.limit <= 0 else ns.limit
                 entries = engine.read_audit_log(limit=limit)
                 if ns.as_json:
@@ -656,7 +712,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "claim":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 lease = engine.claim_worker(worker_id=ns.worker, pid=ns.pid)
                 if ns.as_json:
                     print(json.dumps(lease, indent=2))
@@ -667,7 +725,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "release":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 released = engine.release_worker(worker_id=ns.worker)
                 if ns.as_json:
                     print(json.dumps({"released": released}, indent=2))
@@ -676,25 +736,38 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             if cmd == "goto":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.goto(target_state=ns.target, reason=ns.reason, data_updates=updates)
                 return _emit_outcome(outcome, as_json=ns.as_json, no_fail_exit=True)
 
             if cmd == "start":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge,
+                    ns.state_file,
+                    ns.project_dir,
+                    style=ns.style,
+                    defines=defines,
+                    reset=ns.reset,
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.start(reset=ns.reset, data_updates=updates)
                 return _emit_outcome(outcome, as_json=ns.as_json, no_fail_exit=True)
 
             if cmd == "check":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.check(target=ns.target, data_updates=updates)
                 return _emit_outcome(outcome, as_json=ns.as_json, no_fail_exit=ns.no_fail_exit)
 
             if cmd == "next":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.step(
                     target=".AUTO",
@@ -704,7 +777,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return _emit_outcome(outcome, as_json=ns.as_json, no_fail_exit=ns.no_fail_exit)
 
             if cmd == "step":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.step(
                     target=ns.target,
@@ -716,7 +791,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return _emit_outcome(outcome, as_json=ns.as_json, no_fail_exit=ns.no_fail_exit)
 
             if cmd == "back":
-                engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+                engine = _make_engine(
+                    ns.cartridge, ns.state_file, ns.project_dir, style=ns.style, defines=defines
+                )
                 updates = parse_data_inputs(ns.data, ns.kv)
                 outcome = engine.step(
                     target=".BACK",
@@ -728,6 +805,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         # Legacy / root invocation (`flux`, `flux -c ... -x`, `flux -s START -t NEXT`)
         legacy_parser = _build_legacy_parser()
         ns = legacy_parser.parse_args(args_list)
+        defines = parse_data_inputs(None, getattr(ns, "defines", None))
 
         if ns.export:
             working_dir, state_file = _resolve_dirs(ns.project_dir, ns.state_file)
@@ -736,11 +814,20 @@ def run_cli(argv: list[str] | None = None) -> int:
                 base_dir=working_dir,
                 state_file=state_file,
             )
-            yaml_path = export_python_to_yaml(target_path, base_dir=working_dir)
+            yaml_path = export_python_to_yaml(
+                target_path, base_dir=working_dir, constants=defines or None
+            )
             print(str(yaml_path))
             return EXIT_OK
 
-        engine = _make_engine(ns.cartridge, ns.state_file, ns.project_dir, style=ns.style)
+        engine = _make_engine(
+            ns.cartridge,
+            ns.state_file,
+            ns.project_dir,
+            style=ns.style,
+            defines=defines,
+            reset=ns.reset,
+        )
         updates = parse_data_inputs(ns.data, ns.kv)
 
         if ns.transition is None:

@@ -30,6 +30,7 @@ BUILTIN_TEMPLATE_VARS = frozenset(
         "data",
         "cartridge_dir",
         "working_dir",
+        "constants",
     }
 )
 
@@ -59,6 +60,8 @@ def _collect_known_data_keys(cartridge: Cartridge) -> set[str]:
     known: set[str] = set(BUILTIN_TEMPLATE_VARS)
     sample_data = copy.deepcopy(cartridge.initial_data)
     known.update(str(k) for k in sample_data)
+    known.update(str(k) for k in cartridge.constants)
+    known.update(str(k) for k in cartridge.constant_specs)
 
     for state in cartridge.states.values():
         if callable(state.before):
@@ -286,7 +289,13 @@ def validate_cartridge(
         if state.subcartridge is not None:
             base_dir = cartridge.source_path.parent if cartridge.source_path else Path.cwd()
             try:
-                sub_cart = load_cartridge(state.subcartridge.path, base_dir=base_dir)
+                sub_consts = dict(state.subcartridge.constants) or None
+                sub_cart = load_cartridge(
+                    state.subcartridge.path,
+                    base_dir=base_dir,
+                    constants=sub_consts,
+                    ignore_session_constants=True,
+                )
                 if sub_cart.source_path is None or sub_cart.source_path.resolve() not in visited_files:
                     sub_issues = validate_cartridge(sub_cart, _visited_paths=visited_files)
                     if not any(s.terminal for s in sub_cart.states.values()):

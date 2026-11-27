@@ -25,6 +25,16 @@ BeforeHook = Callable[..., dict[str, Any] | None]
 
 
 @dataclass
+class ConstantSpec:
+    """Compile-time cartridge constant specification (`constants:` schema)."""
+
+    name: str
+    default: Any = None
+    description: str = ""
+    choices: list[Any] = field(default_factory=list)
+
+
+@dataclass
 class GuardContext:
     """Runtime context passed into Python callable guards and lifecycle hooks."""
 
@@ -37,6 +47,7 @@ class GuardContext:
     cartridge_dir: Path | None = None
     state_entered_at: float | None = None
     entry_snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    constants: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,6 +102,7 @@ class SubcartridgeSpec:
     state_file: str | None = None
     data_in: dict[str, Any] = field(default_factory=dict)
     data_out: list[str] = field(default_factory=list)
+    constants: dict[str, Any] = field(default_factory=dict)
     inherit_data: bool = True
     reset_on_enter: bool = True
 
@@ -188,6 +200,8 @@ class Cartridge:
     role: str = ""
     initial_state: str = "START"
     initial_data: dict[str, Any] = field(default_factory=dict)
+    constants: dict[str, Any] = field(default_factory=dict)
+    constant_specs: dict[str, ConstantSpec] = field(default_factory=dict)
     state_aliases: dict[str, str] = field(default_factory=dict)
     model_provider: str | None = None
     source_path: Path | None = None
@@ -255,6 +269,7 @@ class SessionState:
     current_state: str
     history: list[str] = field(default_factory=list)
     data: dict[str, Any] = field(default_factory=dict)
+    constants: dict[str, Any] = field(default_factory=dict)
     attempts: dict[str, int] = field(default_factory=dict)
     step_count: int = 0
     last_errors: list[str] = field(default_factory=list)
@@ -274,6 +289,8 @@ class SessionState:
             "last_errors": list(self.last_errors),
             "audit_log": [entry.to_dict() for entry in self.audit_log[-50:]],
         }
+        if self.constants:
+            payload["constants"] = dict(self.constants)
         if self.state_entered_at is not None:
             payload["state_entered_at"] = self.state_entered_at
         if self.entry_snapshots:
@@ -287,11 +304,13 @@ class SessionState:
         entered_raw = raw.get("state_entered_at")
         snaps_raw = raw.get("entry_snapshots")
         worker_raw = raw.get("active_worker")
+        consts_raw = raw.get("constants")
         return cls(
             cartridge_path=str(raw.get("cartridge_path", "")),
             current_state=str(raw.get("current_state", "START")),
             history=[str(s) for s in raw.get("history", [])],
             data=dict(raw.get("data", {})),
+            constants=dict(consts_raw) if isinstance(consts_raw, dict) else {},
             attempts={str(k): int(v) for k, v in raw.get("attempts", {}).items()},
             step_count=int(raw.get("step_count", 0)),
             last_errors=[str(e) for e in raw.get("last_errors", [])],
@@ -326,6 +345,7 @@ class StepOutcome:
     worker: dict[str, Any] | None = None
     subcartridge_status: dict[str, Any] | None = None
     data: dict[str, Any] = field(default_factory=dict)
+    constants: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -355,6 +375,8 @@ class StepOutcome:
             "prompt": self.rendered_output,
             "raw_prompt": self.raw_prompt,
         }
+        if self.constants:
+            payload["constants"] = dict(self.constants)
         if self.auto_steps:
             payload["auto_steps"] = list(self.auto_steps)
         if self.worker:

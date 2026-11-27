@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -14,6 +16,7 @@ import yaml
 
 from flux_player.models import (
     Cartridge,
+    ConstantSpec,
     FailurePolicy,
     GuardKind,
     GuardSpec,
@@ -50,8 +53,7 @@ class CartridgeLoadError(ValueError):
     """Raised when a cartridge cannot be parsed into a valid Cartridge model."""
 
 
-def _bound_cartridge_from_session(search_root: Path, state_file: Path | None = None) -> Path | None:
-    """Inspect active `.flux/state.json` for a bound `cartridge_path` when local files are absent."""
+def _session_candidates(search_root: Path, state_file: Path | None = None) -> list[Path]:
     candidates: list[Path] = []
     if state_file is not None:
         candidates.append(state_file)
@@ -59,8 +61,12 @@ def _bound_cartridge_from_session(search_root: Path, state_file: Path | None = N
     if env_override:
         candidates.append(Path(env_override).expanduser().resolve())
     candidates.append(search_root / ".flux" / "state.json")
+    return candidates
 
-    for sf in candidates:
+
+def _bound_cartridge_from_session(search_root: Path, state_file: Path | None = None) -> Path | None:
+    """Inspect active `.flux/state.json` for a bound `cartridge_path` when local files are absent."""
+    for sf in _session_candidates(search_root, state_file):
         if not sf.is_file():
             continue
         try:
@@ -73,6 +79,121 @@ def _bound_cartridge_from_session(search_root: Path, state_file: Path | None = N
             if resolved.is_file():
                 return resolved.resolve()
     return None
+
+
+def bound_constants_from_session(
+    search_root: Path, state_file: Path | None = None
+) -> dict[str, Any]:
+    """Read immutable `constants` bound in an active `.flux/state.json` session."""
+    for sf in _session_candidates(search_root, state_file):
+        if not sf.is_file():
+            continue
+        try:
+            raw = json.loads(sf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict) and isinstance(raw.get("constants"), dict):
+            return copy.deepcopy(raw["constants"])
+    return {}
+
+
+def _parse_constant_specs(raw_specs: Any) -> dict[str, ConstantSpec]:
+    if raw_specs is None:
+        return {}
+    if not isinstance(raw_specs, dict):
+        raise CartridgeLoadError(
+            f"`constants` declaration must be a mapping, got {type(raw_specs).__name__}."
+        )
+    specs: dict[str, ConstantSpec] = {}
+    for key, val in raw_specs.items():
+        name = str(key).strip()
+        if not name:
+            raise CartridgeLoadError("`constants` cannot contain an empty key.")
+        if isinstance(val, ConstantSpec):
+            specs[name] = val
+        elif isinstance(val, dict) and (
+            "default" in val or "description" in val or "choices" in val
+        ):
+            choices_raw = val.get("choices") or []
+            if not isinstance(choices_raw, (list, tuple)):
+                raise CartridgeLoadError(f"`constants.{name}.choices` must be a list.")
+            specs[name] = ConstantSpec(
+                name=name,
+                default=copy.deepcopy(val.get("default")),
+                description=str(val.get("description", "")),
+                choices=list(choices_raw),
+            )
+        else:
+            specs[name] = ConstantSpec(name=name, default=copy.deepcopy(val))
+    return specs
+
+
+def _coerce_constant_type(val: Any, default: Any) -> Any:
+    if isinstance(default, bool) and isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    if isinstance(default, int) and not isinstance(default, bool) and isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return val
+    if isinstance(default, float) and isinstance(val, str):
+        try:
+            return float(val.strip())
+        except ValueError:
+            return val
+    return val
+
+
+def _resolve_constants(
+    specs: dict[str, ConstantSpec],
+    provided: dict[str, Any] | None,
+    strict_declared: bool = True,
+) -> dict[str, Any]:
+    effective = {name: copy.deepcopy(spec.default) for name, spec in specs.items()}
+    for raw_k, raw_v in (provided or {}).items():
+        key = str(raw_k).strip()
+        if specs and strict_declared and key not in specs:
+            allowed = ", ".join(sorted(specs))
+            raise CartridgeLoadError(
+                f"Unknown cartridge constant '{key}'. Declared constants: {allowed}."
+            )
+        spec = specs.get(key)
+        coerced = _coerce_constant_type(raw_v, spec.default) if spec is not None else raw_v
+        if spec is not None and spec.choices and coerced not in spec.choices:
+            raise CartridgeLoadError(
+                f"Invalid value {coerced!r} for constant '{key}' (allowed choices: {spec.choices})."
+            )
+        effective[key] = copy.deepcopy(coerced)
+    return effective
+
+
+def _condition_matches(cond: Any, constants: dict[str, Any], location: str) -> bool:
+    if not isinstance(cond, dict):
+        raise CartridgeLoadError(f"Constant condition on {location} must be a mapping.")
+    for key, expected in cond.items():
+        actual = constants.get(str(key))
+        if isinstance(expected, (list, tuple, set)):
+            if actual not in expected:
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def _matches_constant_predicates(
+    raw_obj: dict[str, Any],
+    constants: dict[str, Any],
+    location: str,
+) -> bool:
+    if_cond = raw_obj.get("if_constant") if "if_constant" in raw_obj else raw_obj.get("when_constant")
+    if if_cond is not None and not _condition_matches(if_cond, constants, location):
+        return False
+    unless_cond = raw_obj.get("unless_constant")
+    return not (unless_cond is not None and _condition_matches(unless_cond, constants, location))
 
 
 def resolve_cartridge_path(
@@ -126,8 +247,11 @@ def read_raw_yaml(path: Path) -> Any:
         return yaml.safe_load(handle)
 
 
-def read_raw_python(path: Path) -> Any:
-    """Import a Python cartridge module in isolation without sys.modules collisions."""
+def _load_python_module_raw(
+    path: Path,
+    constants: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, ConstantSpec]]:
+    """Import a Python cartridge module in isolation, invoking `build_cartridge(constants)` if present."""
     resolved = path.resolve()
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
     module_name = f"_flux_cartridge_{resolved.stem}_{digest}"
@@ -158,11 +282,33 @@ def read_raw_python(path: Path) -> Any:
             if extra in sys.path:
                 sys.path.remove(extra)
 
+    raw_mod_consts = getattr(module, "CONSTANTS", getattr(module, "cartridge_constants", None))
+    mod_specs = _parse_constant_specs(raw_mod_consts)
+
+    builder = getattr(module, "build_cartridge", None)
+    if callable(builder):
+        eff = _resolve_constants(mod_specs, constants, strict_declared=bool(mod_specs))
+        sig = inspect.signature(builder)
+        built = builder() if not sig.parameters else builder(copy.deepcopy(eff))
+        return built, mod_specs
+
     if not hasattr(module, "cartridge"):
         raise CartridgeLoadError(
-            f"Python cartridge {resolved} must define a top-level `cartridge` variable."
+            f"Python cartridge {resolved} must define `cartridge` or `build_cartridge(constants)`."
         )
-    return module.cartridge
+    cart_attr = module.cartridge
+    if callable(cart_attr):
+        eff = _resolve_constants(mod_specs, constants, strict_declared=bool(mod_specs))
+        sig = inspect.signature(cart_attr)
+        built = cart_attr() if not sig.parameters else cart_attr(copy.deepcopy(eff))
+        return built, mod_specs
+    return cart_attr, mod_specs
+
+
+def read_raw_python(path: Path, constants: dict[str, Any] | None = None) -> Any:
+    """Import a Python cartridge module in isolation without sys.modules collisions."""
+    raw, _ = _load_python_module_raw(path, constants=constants)
+    return raw
 
 
 def _as_str_list(raw_val: Any) -> list[str]:
@@ -326,12 +472,16 @@ def _parse_subcartridge(raw: Any, state_name: str) -> SubcartridgeSpec | None:
         data_in = raw.get("data_in") or {}
         if not isinstance(data_in, dict):
             raise CartridgeLoadError(f"`subcartridge.data_in` in state '{state_name}' must be a mapping.")
+        sub_consts = raw.get("constants") or {}
+        if not isinstance(sub_consts, dict):
+            raise CartridgeLoadError(f"`subcartridge.constants` in state '{state_name}' must be a mapping.")
         data_out = _as_str_list(raw.get("data_out"))
         return SubcartridgeSpec(
             path=str(sub_path).strip(),
             state_file=str(raw["state_file"]).strip() if raw.get("state_file") else None,
             data_in=dict(data_in),
             data_out=data_out,
+            constants=dict(sub_consts),
             inherit_data=bool(raw.get("inherit_data", True)),
             reset_on_enter=bool(raw.get("reset_on_enter", True)),
         )
@@ -430,10 +580,11 @@ def _parse_transition(raw: Any, state_name: str, index: int) -> TransitionConfig
     )
 
 
-def _parse_state(name: str, raw: Any) -> StateConfig:
+def _parse_state(name: str, raw: Any, constants: dict[str, Any] | None = None) -> StateConfig:
     if not isinstance(raw, dict):
         raise CartridgeLoadError(f"State '{name}' must be a mapping, got {type(raw).__name__}")
 
+    eff_consts = constants or {}
     prompt = raw.get("prompt", "")
     if not isinstance(prompt, str) and not callable(prompt):
         raise CartridgeLoadError(
@@ -446,7 +597,13 @@ def _parse_state(name: str, raw: Any) -> StateConfig:
     if not isinstance(raw_transitions, list):
         raise CartridgeLoadError(f"The transitions/events variable in state '{name}' must be a list.")
 
-    transitions = [_parse_transition(t, name, idx) for idx, t in enumerate(raw_transitions)]
+    transitions: list[TransitionConfig] = []
+    for idx, t in enumerate(raw_transitions):
+        if isinstance(t, dict) and not _matches_constant_predicates(
+            t, eff_consts, f"state '{name}' transition #{idx}"
+        ):
+            continue
+        transitions.append(_parse_transition(t, name, idx))
 
     raw_guards = raw.get("guards") or []
     if not isinstance(raw_guards, list):
@@ -514,7 +671,12 @@ def _parse_state(name: str, raw: Any) -> StateConfig:
     )
 
 
-def normalize_cartridge(raw: Any, source_path: Path | None = None) -> Cartridge:
+def normalize_cartridge(
+    raw: Any,
+    source_path: Path | None = None,
+    constants: dict[str, Any] | None = None,
+    extra_constant_specs: dict[str, ConstantSpec] | None = None,
+) -> Cartridge:
     """Normalize a raw dict (v3 `states:` or legacy v2 top-level states) into a Cartridge."""
     if isinstance(raw, Cartridge):
         if source_path and raw.source_path is None:
@@ -535,8 +697,20 @@ def normalize_cartridge(raw: Any, source_path: Path | None = None) -> Cartridge:
     default_name = source_path.stem if source_path else "flux-workflow"
 
     if is_v3:
+        merged_specs: dict[str, ConstantSpec] = dict(extra_constant_specs or {})
+        merged_specs.update(_parse_constant_specs(raw.get("constants")))
+        effective_consts = _resolve_constants(
+            merged_specs,
+            constants,
+            strict_declared=bool(merged_specs),
+        )
         raw_states = raw["states"]
-        states = {str(state_name): _parse_state(str(state_name), state_def) for state_name, state_def in raw_states.items()}
+        states = {
+            str(state_name): _parse_state(str(state_name), state_def, constants=effective_consts)
+            for state_name, state_def in raw_states.items()
+            if not isinstance(state_def, dict)
+            or _matches_constant_predicates(state_def, effective_consts, f"state '{state_name}'")
+        }
         initial_state = str(raw.get("initial_state", "START"))
         top_role = str(raw.get("role", ""))
         if not top_role and initial_state in states and states[initial_state].role:
@@ -544,14 +718,25 @@ def normalize_cartridge(raw: Any, source_path: Path | None = None) -> Cartridge:
         aliases_raw = raw.get("state_aliases") or {}
         if not isinstance(aliases_raw, dict):
             raise CartridgeLoadError("`state_aliases` must be a mapping of old_state -> new_state.")
-        aliases = {str(k): str(v) for k, v in aliases_raw.items()}
+        aliases = {
+            str(k): str(v)
+            for k, v in aliases_raw.items()
+            if str(v) in states
+        }
+        # Preserve invalid aliases pointing to non-existent states when no constants pruned them so validator catches typos
+        for k, v in aliases_raw.items():
+            if str(v) not in raw_states:
+                aliases[str(k)] = str(v)
         provider = str(raw["model_provider"]) if raw.get("model_provider") is not None else None
+        init_data = dict(raw.get("initial_data") or {})
         return Cartridge(
             name=str(raw.get("name", default_name)),
             description=str(raw.get("description", "")),
             role=top_role,
             initial_state=initial_state,
-            initial_data=dict(raw.get("initial_data") or {}),
+            initial_data=init_data,
+            constants=effective_consts,
+            constant_specs=merged_specs,
             state_aliases=aliases,
             model_provider=provider,
             states=states,
@@ -559,13 +744,18 @@ def normalize_cartridge(raw: Any, source_path: Path | None = None) -> Cartridge:
             schema_version="3.0",
         )
 
-    states = {str(state_name): _parse_state(str(state_name), state_def) for state_name, state_def in raw.items()}
+    eff_v2 = dict(constants or {})
+    states = {
+        str(state_name): _parse_state(str(state_name), state_def, constants=eff_v2)
+        for state_name, state_def in raw.items()
+    }
     start_state = states.get("START")
     top_role = (start_state.role or "") if start_state else ""
     return Cartridge(
         name=default_name,
         role=top_role,
         initial_state="START",
+        constants=eff_v2,
         states=states,
         source_path=source_path,
         schema_version="2.0",
@@ -576,11 +766,28 @@ def load_cartridge(
     path: str | Path | None = None,
     base_dir: Path | None = None,
     state_file: Path | None = None,
+    constants: dict[str, Any] | None = None,
+    ignore_session_constants: bool = False,
 ) -> Cartridge:
-    """Resolve, read, and normalize a YAML or Python cartridge."""
-    resolved = resolve_cartridge_path(path, base_dir=base_dir, state_file=state_file)
-    raw = read_raw_python(resolved) if resolved.suffix == ".py" else read_raw_yaml(resolved)
-    return normalize_cartridge(raw, source_path=resolved)
+    """Resolve, read, and normalize a YAML or Python cartridge (binding session constants if active)."""
+    search_root = (base_dir or Path.cwd()).resolve()
+    resolved = resolve_cartridge_path(path, base_dir=search_root, state_file=state_file)
+    merged_consts: dict[str, Any] = {}
+    if not ignore_session_constants:
+        merged_consts.update(bound_constants_from_session(search_root, state_file=state_file))
+    if constants:
+        merged_consts.update(constants)
+
+    if resolved.suffix == ".py":
+        raw, mod_specs = _load_python_module_raw(resolved, constants=merged_consts)
+        return normalize_cartridge(
+            raw,
+            source_path=resolved,
+            constants=merged_consts,
+            extra_constant_specs=mod_specs,
+        )
+    raw_yaml = read_raw_yaml(resolved)
+    return normalize_cartridge(raw_yaml, source_path=resolved, constants=merged_consts)
 
 
 def _check_yaml_serializable(obj: Any, location: str = "cartridge") -> None:
@@ -600,13 +807,14 @@ def export_python_to_yaml(
     path: str | Path,
     output_path: str | Path | None = None,
     base_dir: Path | None = None,
+    constants: dict[str, Any] | None = None,
 ) -> Path:
     """Export a static Python cartridge file to YAML."""
     resolved = resolve_cartridge_path(path, base_dir=base_dir)
     if resolved.suffix != ".py":
         raise CartridgeLoadError(f"Expected a .py cartridge to export, got {resolved}")
 
-    raw = read_raw_python(resolved)
+    raw = read_raw_python(resolved, constants=constants)
     _check_yaml_serializable(raw)
 
     dest = Path(output_path).expanduser().resolve() if output_path else resolved.with_suffix(".yaml")

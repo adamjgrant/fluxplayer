@@ -255,6 +255,9 @@ def render_step_output(
     model_line = _format_model_requirement(cartridge, state_cfg)
     if model_line:
         meta_lines.append(model_line)
+    if cartridge.constants:
+        const_fmt = ", ".join(f"`{k}={v!r}`" for k, v in cartridge.constants.items())
+        meta_lines.append(f"**Locked Constants:** {const_fmt}")
     worker_line = _format_worker_policy(state_cfg, session.data, merged_extra)
     if worker_line:
         meta_lines.append(worker_line)

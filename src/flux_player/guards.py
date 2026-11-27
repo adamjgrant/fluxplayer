@@ -163,6 +163,10 @@ def _eval_command(spec: GuardSpec, ctx: GuardContext) -> GuardResult:
         env["FLUX_DATA_JSON"] = json.dumps(ctx.data)
     except TypeError:
         env["FLUX_DATA_JSON"] = "{}"
+    try:
+        env["FLUX_CONSTANTS_JSON"] = json.dumps(ctx.constants)
+    except TypeError:
+        env["FLUX_CONSTANTS_JSON"] = "{}"
 
     try:
         proc = subprocess.run(
@@ -417,6 +421,8 @@ def _eval_callable(spec: GuardSpec, ctx: GuardContext) -> GuardResult:
 
 def _extra_vars_from_ctx(ctx: GuardContext) -> dict[str, Any]:
     extra: dict[str, Any] = {
+        **ctx.constants,
+        "constants": dict(ctx.constants),
         "state": ctx.state,
         "target": ctx.target,
         "attempt": ctx.attempt,

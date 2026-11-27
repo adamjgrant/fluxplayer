@@ -1,14 +1,15 @@
-# Flux Player (v3.1)
+# Flux Player (v3.2)
 
 **Deterministic state-machine guardrails and workflow engine for LLM coding agents.**
 
-Flux keeps multi-step AI coding, research, and production workflows strictly on the rails. Instead of giving an LLM a giant prompt and hoping it doesn't skip verification or hallucinate progress, you define a **cartridge** (`cartridge.yaml` or `cartridge.py`) with explicit states, **automated "pass muster" guardrails**, **composite sub-cartridges**, **stale-output protection**, and **predetermined remediation prompts + rollback routing** when checks fail.
+Flux keeps multi-step AI coding, research, and production workflows strictly on the rails. Instead of giving an LLM a giant prompt and hoping it doesn't skip verification or hallucinate progress, you define a **cartridge** (`cartridge.yaml` or `cartridge.py`) with explicit states, **compile-time constants that permanently specialize the state graph**, **automated "pass muster" guardrails**, **composite sub-cartridges**, **stale-output protection**, and **predetermined remediation prompts + rollback routing** when checks fail.
 
 ---
 
 ## Why Flux?
 
 - **Persisted State & Anti-Spoofing (`.flux/state.json` + `.flux/audit.jsonl`):** Tracks the true active state, state history stack (`.BACK`), structured `data` context, retry counters, advisory file locks, active-worker leases, and a full append-only JSONL audit trail.
+- **Immutable Cartridge Constants (`-D KEY=VALUE` / `--define`, `if_constant`, `build_cartridge`):** Pass `-D key=value` at `flux start` to permanently prune/reshape states and transitions for the lifetime of a session (persisted in `.flux/state.json["constants"]` and protected against mid-session mutation), reflected across `flux status`, `flux graph`, and `flux validate`.
 - **Zero-Symlink Session Binding & `{cartridge_dir}`:** Start once with `flux -C <project> start -c /path/to/cartridge.py`; subsequent `flux status`, `flux check`, `flux next`, and `flux step` calls automatically bind to that cartridge without copying or symlinking files into `<project>`.
 - **First-Class Sub-Cartridges (`subcartridge:`):** Attach nested Flux cartridges to any parent state with `data_in` / `data_out` wiring, automatic terminal-completion guards, recursive `flux validate`, and nested Mermaid `flux graph` diagrams.
 - **Stale-Artifact Protection (`fresh_outputs: true` & `newer_than`):** Snapshots pre-existing deliverables at state entry so rolled-back or multi-iteration loops cannot coast through QA gates on stale files from an earlier pass.
@@ -42,7 +43,7 @@ Available starter templates: `engineering` (default), `research`, `minimal`.
 | Command | Description |
 | --- | --- |
 | `flux init [-t engineering\|research\|minimal] [--with-agents-md]` | Scaffold a starter `cartridge.yaml` (and optional `AGENTS.md` block) |
-| `flux start [-C dir] [-c path] [--reset] [--set k=v]` | Start or resume a session (binds `cartridge_path` in `.flux/state.json`) |
+| `flux start [-C dir] [-c path] [-D k=v] [--reset] [--set k=v]` | Start or resume a session (binds `cartridge_path` & `constants` in `.flux/state.json`) |
 | `flux prompt [--raw] [-s STATE]` | Emit active state instructions (`--raw` outputs clean worker-only prompt) |
 | `flux check [TARGET] [--set k=v]` | Dry-run exit guardrails against active session without mutating state or retries |
 | `flux step <TARGET> [--dry-run] [--set k=v] [--data JSON]` | Run guardrails and transition to `<TARGET>` (exits `0` on pass, `2` if blocked) |
