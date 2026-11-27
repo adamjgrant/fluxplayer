@@ -370,7 +370,7 @@ FINAL_MAP_EL_EVENTS = [{
   "target": "MAP_EVIDENCE_LOCKER",
   "if_the_user": "asks to go to the map"
 }, {
-  "target": "EVIDENCE_LOCKER_MAP",
+  "target": "EVIDENCE_LOCKER_MAP_FINAL",
   "if_the_user": "asks to go to the evidence_locker"
 }]
 
@@ -507,7 +507,7 @@ cartridge = {
         map_key = "map_level_final"
       ).hard_set_events(FINAL_STATE_EVENTS + [
         {
-          "target": "EVIDENCE_LOCKER_MAP",
+          "target": "EVIDENCE_LOCKER_MAP_FINAL",
           "if_the_user": "Wants to go to the evidence locker"
         }
       ]).key_dict(),

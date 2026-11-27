@@ -1,0 +1,86 @@
+name: Feature Delivery with Guardrails
+description: Multi-step engineering workflow enforcing planning, clean tests, no TODOs, and structured sign-off.
+role: You are a staff software engineer executing one verified phase at a time.
+
+initial_data:
+  branch_goal: "Deliver tested, production-ready code"
+
+states:
+  START:
+    prompt: |
+      Goal: {branch_goal}
+
+      1. Understand the user's requirements and inspect relevant files.
+      2. Write a concise design and verification plan to `PLAN.md` containing `## Summary` and `## Verification`.
+    transitions:
+      - target: IMPLEMENT
+        when: PLAN.md is written with Summary and Verification sections
+        guards:
+          - type: file_exists
+            path: PLAN.md
+            non_empty: true
+          - type: file_contains
+            path: PLAN.md
+            contains: "## Summary"
+          - type: file_contains
+            path: PLAN.md
+            contains: "## Verification"
+        on_fail: .SELF
+        fail_prompt: |
+          Cannot enter `IMPLEMENT` yet because `PLAN.md` is incomplete:
+          {errors}
+
+          Write `PLAN.md` with both `## Summary` and `## Verification` sections, then run `flux step IMPLEMENT`.
+
+  IMPLEMENT:
+    prompt: |
+      Implement the changes outlined in `PLAN.md` along with automated tests.
+      Ensure zero `TODO` or `FIXME` placeholders remain in `src/`.
+    transitions:
+      - target: VERIFY
+        when: Implementation and tests are written
+        guards:
+          - command: uv run pytest -q
+          - type: file_not_contains
+            path: src
+            pattern: "TODO|FIXME"
+            regex: true
+        on_fail: .SELF
+        max_retries: 3
+        on_max_retries: .BACK
+        fail_prompt: |
+          Implementation did not pass muster (attempt {attempt}/{max_retries}):
+          {errors}
+
+          Fix the failing tests or remove remaining TODO/FIXME markers before re-running `flux step VERIFY`.
+        max_retries_prompt: |
+          Implementation failed {attempt} consecutive checks:
+          {errors}
+
+          Rolling back to `START`. Step back, re-read the problem, and revise `PLAN.md` with a simpler approach before coding again.
+      - target: .BACK
+        when: Need to revise PLAN.md before continuing implementation
+
+  VERIFY:
+    prompt: |
+      Run final lint/diff checks and record a concise verification summary:
+      `flux step DONE --set verification_notes="..."`
+    transitions:
+      - target: DONE
+        when: Final verification notes are attached
+        guards:
+          - type: data_has
+            required_keys: [verification_notes]
+            non_empty: true
+        fail_prompt: |
+          Attach non-empty `verification_notes` to finish:
+          `flux step DONE --set verification_notes="All tests green, diff reviewed"`
+      - target: IMPLEMENT
+        when: Found an edge case that needs additional code or tests
+
+  DONE:
+    terminal: true
+    prompt: |
+      Workflow complete!
+      Verification notes: {verification_notes}
+      Share a clear summary of changes with the user.

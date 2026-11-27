@@ -50,3 +50,9 @@ SECOND_PLAYER_WINS:
   events:
     - target: START
       if_the_user: Chooses to play again
+
+TIE:
+  prompt: Both players chose the same hand—it's a tie! Ask if they want to play again.
+  events:
+    - target: START
+      if_the_user: Chooses to play again

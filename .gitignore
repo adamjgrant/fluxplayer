@@ -121,9 +121,11 @@ celerybeat.pid
 # SageMath parsed files
 *.sage.py
 
-# Environments
+# Environments & Flux runtime state
 .env
 .venv
+myenv/
+.flux/
 env/
 venv/
 ENV/

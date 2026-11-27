@@ -1,23 +1,32 @@
-[tool.poetry]
-name = "flux_player"
-version = "2.0.10"
-description = "The missing OS for LLMs"
-authors = ["Adam Grant <hello@adamgrant.me>"]
-license = "MIT"
+[project]
+name = "flux-player"
+version = "3.1.0"
+description = "Deterministic state-machine guardrails and workflow engine for LLM coding agents"
 readme = "README.md"
-packages = [{include = "./"}]
+license = { text = "MIT" }
+authors = [{ name = "Adam Grant", email = "hello@adamgrant.me" }]
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+]
 
-[tool.poetry.dependencies]
-python = "^3.8"
-ruamel-yaml = "^0.18.5"
-ruamel-yaml-clib = "^0.2.8"
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
 
-[tool.poetry.scripts]
-flux = "flux:cli"
-
-[tool.poetry-dynamic-versioning]
-enable = true
+[project.scripts]
+flux = "flux_player.cli:main"
 
 [build-system]
-requires = ["poetry-core>=1.0.0", "poetry-dynamic-versioning>=1.0.0,<2.0.0"]
-build-backend = "poetry_dynamic_versioning.backend"
+requires = ["uv_build>=0.7.0,<1.0.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
