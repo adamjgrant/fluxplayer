@@ -482,6 +482,7 @@ def _parse_subcartridge(raw: Any, state_name: str) -> SubcartridgeSpec | None:
             data_in=dict(data_in),
             data_out=data_out,
             constants=dict(sub_consts),
+            inherit_constants=bool(raw.get("inherit_constants", True)),
             inherit_data=bool(raw.get("inherit_data", True)),
             reset_on_enter=bool(raw.get("reset_on_enter", True)),
         )
@@ -490,7 +491,56 @@ def _parse_subcartridge(raw: Any, state_name: str) -> SubcartridgeSpec | None:
     )
 
 
-def _parse_worker(raw: Any, fallback_model: str | None, state_name: str) -> WorkerSpec | None:
+def _normalize_provider_name(raw_prov: Any) -> str | None:
+    if raw_prov is None:
+        return None
+    low = str(raw_prov).strip().lower()
+    if not low:
+        return None
+    if low == "claude":
+        return "anthropic"
+    if low == "google":
+        return "gemini"
+    return low
+
+
+def _parse_models_map(raw_map: Any, location: str) -> dict[str, str]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, dict):
+        raise CartridgeLoadError(f"`models` on {location} must be a mapping of provider -> model.")
+    parsed: dict[str, str] = {}
+    for k, v in raw_map.items():
+        pk = _normalize_provider_name(k)
+        mv = str(v).strip() if v is not None else ""
+        if pk and mv:
+            parsed[pk] = mv
+    return parsed
+
+
+def _parse_provider_models(raw_pm: Any) -> dict[str, dict[str, str]]:
+    if raw_pm is None:
+        return {}
+    if not isinstance(raw_pm, dict):
+        raise CartridgeLoadError("`provider_models` must be a mapping of provider -> {tier_or_model: model_name}.")
+    out: dict[str, dict[str, str]] = {}
+    for prov_k, mapping in raw_pm.items():
+        pk = _normalize_provider_name(prov_k)
+        if not pk:
+            continue
+        if not isinstance(mapping, dict):
+            raise CartridgeLoadError(f"`provider_models.{prov_k}` must be a mapping.")
+        out[pk] = {str(mk).strip(): str(mv).strip() for mk, mv in mapping.items() if str(mk).strip() and str(mv).strip()}
+    return out
+
+
+def _parse_worker(
+    raw: Any,
+    fallback_model: str | None,
+    fallback_provider: str | None,
+    fallback_models: dict[str, str] | None,
+    state_name: str,
+) -> WorkerSpec | None:
     if raw is None:
         return None
     if isinstance(raw, WorkerSpec):
@@ -499,9 +549,17 @@ def _parse_worker(raw: Any, fallback_model: str | None, state_name: str) -> Work
         raise CartridgeLoadError(f"`worker`/`dispatch` in state '{state_name}' must be a mapping.")
     max_turns = raw.get("max_turns")
     max_parallel = raw.get("max_parallel")
+    w_models = _parse_models_map(raw.get("models"), f"state '{state_name}' worker")
+    merged_models = {**(fallback_models or {}), **w_models}
+    eff_prov = _normalize_provider_name(raw.get("provider")) or fallback_provider
+    if eff_prov and eff_prov in merged_models:
+        eff_model: str | None = merged_models[eff_prov]
+    else:
+        eff_model = str(raw["model"]) if raw.get("model") is not None else fallback_model
     return WorkerSpec(
-        provider=str(raw["provider"]) if raw.get("provider") is not None else None,
-        model=str(raw["model"]) if raw.get("model") is not None else fallback_model,
+        provider=eff_prov,
+        model=eff_model,
+        models=merged_models,
         stateless=bool(raw.get("stateless", False)),
         max_turns=int(max_turns) if max_turns is not None else None,
         max_parallel=int(max_parallel) if max_parallel is not None else None,
@@ -580,7 +638,14 @@ def _parse_transition(raw: Any, state_name: str, index: int) -> TransitionConfig
     )
 
 
-def _parse_state(name: str, raw: Any, constants: dict[str, Any] | None = None) -> StateConfig:
+def _parse_state(
+    name: str,
+    raw: Any,
+    constants: dict[str, Any] | None = None,
+    active_provider: str | None = None,
+    default_provider: str | None = None,
+    provider_models: dict[str, dict[str, str]] | None = None,
+) -> StateConfig:
     if not isinstance(raw, dict):
         raise CartridgeLoadError(f"State '{name}' must be a mapping, got {type(raw).__name__}")
 
@@ -630,9 +695,38 @@ def _parse_state(name: str, raw: Any, constants: dict[str, Any] | None = None) -
     role = str(raw["role"]) if raw.get("role") is not None else None
     persona_raw = raw.get("persona") or raw.get("actor") or raw.get("agent")
     persona = str(persona_raw) if persona_raw is not None else None
-    model = str(raw["model"]) if raw.get("model") is not None else None
+    base_model = str(raw["model"]) if raw.get("model") is not None else None
+    state_models = _parse_models_map(raw.get("models") or raw.get("model_alternatives"), f"state '{name}'")
+    if base_model and provider_models:
+        for prov_k, tier_map in provider_models.items():
+            if prov_k not in state_models and base_model in tier_map:
+                state_models[prov_k] = tier_map[base_model]
+    inferred_base_prov = (
+        "anthropic"
+        if (base_model and base_model.lower() in ("opus", "sonnet", "haiku"))
+        else "gemini"
+        if (base_model and base_model.lower() in ("argon", "neon", "hydrogen"))
+        else default_provider
+    )
+    if base_model and inferred_base_prov and inferred_base_prov not in state_models:
+        state_models[inferred_base_prov] = base_model
+    model = state_models[active_provider] if (active_provider and active_provider in state_models) else base_model
+    if active_provider and model is None and base_model and provider_models:
+        pm_for_active = provider_models.get(active_provider, {})
+        if base_model in pm_for_active:
+            model = pm_for_active[base_model]
     worker_raw = raw.get("worker") if "worker" in raw else raw.get("dispatch")
-    worker = _parse_worker(worker_raw, fallback_model=model, state_name=name)
+    if isinstance(worker_raw, dict) and active_provider:
+        worker_raw = {**worker_raw, "provider": active_provider}
+        if active_provider in state_models:
+            worker_raw["model"] = state_models[active_provider]
+    worker = _parse_worker(
+        worker_raw,
+        fallback_model=model,
+        fallback_provider=active_provider,
+        fallback_models=state_models,
+        state_name=name,
+    )
     if model is None and worker is not None and worker.model is not None:
         model = worker.model
 
@@ -653,6 +747,7 @@ def _parse_state(name: str, raw: Any, constants: dict[str, Any] | None = None) -
         prompt=prompt,
         persona=persona,
         model=model,
+        models=state_models,
         role=role,
         expected_outputs=expected_outputs,
         fresh_outputs=fresh_outputs,
@@ -705,8 +800,18 @@ def normalize_cartridge(
             strict_declared=bool(merged_specs),
         )
         raw_states = raw["states"]
+        default_prov = _normalize_provider_name(raw.get("model_provider"))
+        active_prov = _normalize_provider_name(effective_consts.get("model_provider")) or default_prov
+        prov_models = _parse_provider_models(raw.get("provider_models") or raw.get("model_tiers"))
         states = {
-            str(state_name): _parse_state(str(state_name), state_def, constants=effective_consts)
+            str(state_name): _parse_state(
+                str(state_name),
+                state_def,
+                constants=effective_consts,
+                active_provider=active_prov,
+                default_provider=default_prov,
+                provider_models=prov_models,
+            )
             for state_name, state_def in raw_states.items()
             if not isinstance(state_def, dict)
             or _matches_constant_predicates(state_def, effective_consts, f"state '{state_name}'")
@@ -727,7 +832,7 @@ def normalize_cartridge(
         for k, v in aliases_raw.items():
             if str(v) not in raw_states:
                 aliases[str(k)] = str(v)
-        provider = str(raw["model_provider"]) if raw.get("model_provider") is not None else None
+        provider = active_prov or (str(raw["model_provider"]) if raw.get("model_provider") is not None else None)
         init_data = dict(raw.get("initial_data") or {})
         return Cartridge(
             name=str(raw.get("name", default_name)),
@@ -739,6 +844,7 @@ def normalize_cartridge(
             constant_specs=merged_specs,
             state_aliases=aliases,
             model_provider=provider,
+            provider_models=prov_models,
             states=states,
             source_path=source_path,
             schema_version="3.0",

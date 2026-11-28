@@ -1,4 +1,4 @@
-"""Flux Player v3.2 — Deterministic state-machine guardrails for LLM coding agents."""
+"""Flux Player v3.3 — Deterministic state-machine guardrails for LLM coding agents."""
 
 from flux_player.engine import (
     ConstantMutationError,
@@ -41,7 +41,7 @@ from flux_player.renderer import (
 )
 from flux_player.validator import ValidationIssue, has_validation_errors, validate_cartridge
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 __all__ = [
     "AuditEntry",

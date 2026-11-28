@@ -498,23 +498,35 @@ class FluxEngine:
         assert state_cfg.subcartridge is not None
         sub_spec = state_cfg.subcartridge
         sub_sf = self._subcartridge_state_path(state_cfg)
-        sub_consts: dict[str, Any] = {}
-        for k, v in sub_spec.constants.items():
-            sub_consts[k] = v
         try:
-            sub_cart = load_cartridge(
+            probe_base = self.cartridge_dir
+            probe = load_cartridge(
                 sub_spec.path,
-                base_dir=self.cartridge_dir,
+                base_dir=probe_base,
                 state_file=sub_sf,
-                constants=sub_consts or None,
+                ignore_session_constants=True,
             )
         except FileNotFoundError:
-            sub_cart = load_cartridge(
+            probe_base = self.working_dir
+            probe = load_cartridge(
                 sub_spec.path,
-                base_dir=self.working_dir,
+                base_dir=probe_base,
                 state_file=sub_sf,
-                constants=sub_consts or None,
+                ignore_session_constants=True,
             )
+        sub_consts: dict[str, Any] = {}
+        if sub_spec.inherit_constants and self.cartridge.constants and probe.constant_specs:
+            for ck, cv in self.cartridge.constants.items():
+                if ck in probe.constant_specs:
+                    sub_consts[ck] = copy.deepcopy(cv)
+        for k, v in sub_spec.constants.items():
+            sub_consts[k] = v
+        sub_cart = load_cartridge(
+            sub_spec.path,
+            base_dir=probe_base,
+            state_file=sub_sf,
+            constants=sub_consts or None,
+        )
         return FluxEngine(
             cartridge=sub_cart,
             working_dir=self.working_dir,
@@ -676,6 +688,7 @@ class FluxEngine:
     ) -> StepOutcome:
         state_cfg = self.cartridge.states[outcome.current_state]
         outcome.constants = copy.deepcopy(self.cartridge.constants)
+        outcome.models = dict(state_cfg.models)
         outcome.worker = self._resolved_worker(state_cfg, session.data)
         if outcome.subcartridge_status is None and state_cfg.subcartridge is not None:
             outcome.subcartridge_status = self._subcartridge_summary(

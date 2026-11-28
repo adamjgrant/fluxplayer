@@ -23,6 +23,7 @@ RenderStyle = Literal["agent", "legacy"]
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_.]*)\}")
 _ANTHROPIC_TIER_NAMES = frozenset({"opus", "sonnet", "haiku"})
+_GEMINI_TIER_NAMES = frozenset({"argon", "neon", "hydrogen"})
 
 
 def extract_template_placeholders(text: str) -> list[str]:
@@ -97,18 +98,29 @@ def _format_model_requirement(cartridge: Cartridge, state_cfg: StateConfig) -> s
         prov_low = provider.lower()
         if prov_low in ("anthropic", "claude"):
             label = "Required Anthropic Model"
+        elif prov_low in ("gemini", "google"):
+            label = "Required Gemini Model"
         elif prov_low in ("neutral", "any", "generic"):
             label = "Required Model"
         else:
             label = f"Required {provider.title()} Model"
     elif model_lower in _ANTHROPIC_TIER_NAMES or model_lower.startswith("claude"):
         label = "Required Anthropic Model"
+    elif model_lower in _GEMINI_TIER_NAMES or model_lower.startswith("gemini"):
+        label = "Required Gemini Model"
     else:
         label = "Required Model"
 
+    alt_pairs = [
+        f"{pk}=`{mv}`"
+        for pk, mv in state_cfg.models.items()
+        if mv != state_cfg.model and (not provider or pk != provider.lower())
+    ]
+    alt_suffix = f"; alternatives: {', '.join(alt_pairs)}" if alt_pairs else ""
+
     return (
         f"**{label}:** `{state_cfg.model}` "
-        f'(MUST dispatch worker/subagent with `model: "{state_cfg.model}"`)'
+        f'(MUST dispatch worker/subagent with `model: "{state_cfg.model}"`{alt_suffix})'
     )
 
 

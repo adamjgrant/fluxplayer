@@ -103,6 +103,7 @@ class SubcartridgeSpec:
     data_in: dict[str, Any] = field(default_factory=dict)
     data_out: list[str] = field(default_factory=list)
     constants: dict[str, Any] = field(default_factory=dict)
+    inherit_constants: bool = True
     inherit_data: bool = True
     reset_on_enter: bool = True
 
@@ -113,6 +114,7 @@ class WorkerSpec:
 
     provider: str | None = None
     model: str | None = None
+    models: dict[str, str] = field(default_factory=dict)
     stateless: bool = False
     max_turns: int | None = None
     max_parallel: int | None = None
@@ -125,6 +127,8 @@ class WorkerSpec:
             payload["provider"] = self.provider
         if self.model is not None:
             payload["model"] = self.model
+        if self.models:
+            payload["models"] = dict(self.models)
         if self.stateless:
             payload["stateless"] = True
         if self.max_turns is not None:
@@ -173,6 +177,7 @@ class StateConfig:
     prompt: PromptValue = ""
     persona: str | None = None
     model: str | None = None
+    models: dict[str, str] = field(default_factory=dict)
     role: str | None = None
     expected_outputs: list[str] = field(default_factory=list)
     fresh_outputs: bool = False
@@ -204,6 +209,7 @@ class Cartridge:
     constant_specs: dict[str, ConstantSpec] = field(default_factory=dict)
     state_aliases: dict[str, str] = field(default_factory=dict)
     model_provider: str | None = None
+    provider_models: dict[str, dict[str, str]] = field(default_factory=dict)
     source_path: Path | None = None
     schema_version: str = "3.0"
 
@@ -331,6 +337,7 @@ class StepOutcome:
     current_state: str
     persona: str | None = None
     model: str | None = None
+    models: dict[str, str] = field(default_factory=dict)
     expected_outputs: list[str] = field(default_factory=list)
     attempt: int = 0
     max_retries: int | None = None
@@ -377,6 +384,8 @@ class StepOutcome:
         }
         if self.constants:
             payload["constants"] = dict(self.constants)
+        if self.models:
+            payload["models"] = dict(self.models)
         if self.auto_steps:
             payload["auto_steps"] = list(self.auto_steps)
         if self.worker:
